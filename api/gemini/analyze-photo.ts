@@ -1,11 +1,81 @@
-import { Type, ThinkingLevel } from '@google/genai';
-import {
-  extractErrorDetails,
-  getAiClient,
-  parseJsonBody,
-  type VercelRequestLike,
-  type VercelResponseLike,
-} from '../_lib/gemini';
+import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+
+interface VercelRequestLike {
+  method?: string;
+  body?: unknown;
+}
+
+interface VercelResponseLike {
+  status: (code: number) => VercelResponseLike;
+  json: (data: unknown) => void;
+}
+
+function parseBody<T>(body: unknown): T {
+  if (typeof body === 'string') {
+    try {
+      return JSON.parse(body) as T;
+    } catch {
+      return {} as T;
+    }
+  }
+  return (body ?? {}) as T;
+}
+
+function stripJsonFences(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY 환경 변수가 설정되어 있지 않습니다. Vercel 프로젝트 설정에서 GEMINI_API_KEY를 추가한 뒤 Redeploy 해주세요.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function extractErrorDetails(err: unknown): { status: number; code: string; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('resource_exhausted') ||
+    lower.includes('429') ||
+    lower.includes('quota') ||
+    lower.includes('billing') ||
+    lower.includes('paid')
+  ) {
+    return {
+      status: 402,
+      code: 'PAID_KEY_REQUIRED',
+      message: 'API 사용량 한도 또는 결제 설정 확인이 필요합니다. Google AI Studio API 키 상태를 확인해 주세요.',
+    };
+  }
+
+  if (lower.includes('permission_denied') || lower.includes('403') || lower.includes('api_key_invalid')) {
+    return {
+      status: 403,
+      code: 'API_KEY_ERROR',
+      message: 'API 키가 유효하지 않거나 권한이 없습니다. Vercel 환경 변수(GEMINI_API_KEY)를 확인해 주세요.',
+    };
+  }
+
+  return {
+    status: 500,
+    code: 'AI_REQUEST_FAILED',
+    message: raw || '요청을 처리하는 중 문제가 발생했습니다.',
+  };
+}
 
 export default async function handler(req: VercelRequestLike, res: VercelResponseLike) {
   if (req.method !== 'POST') {
@@ -14,7 +84,7 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
   }
 
   try {
-    const { imageBase64, mimeType, categoryHint } = parseJsonBody<{
+    const { imageBase64, mimeType, categoryHint } = parseBody<{
       imageBase64?: string;
       mimeType?: string;
       categoryHint?: string;
@@ -100,7 +170,7 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
+    const parsed = JSON.parse(stripJsonFences(response.text ?? '{}'));
     res.status(200).json(parsed);
   } catch (err) {
     const info = extractErrorDetails(err);

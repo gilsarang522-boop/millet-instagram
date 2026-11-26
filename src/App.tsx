@@ -48,6 +48,40 @@ const DEFAULT_OVERLAY: OverlayConfig = {
   fontScale: 1,
 };
 
+async function parseApiJson<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError: string
+): Promise<T> {
+  const rawText = await res.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+  } catch {
+    parsed = null;
+  }
+
+  if (!res.ok) {
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      throw new Error(parsed.error);
+    }
+    if (res.status === 504) {
+      throw new Error('서버 응답 시간이 초과되었습니다(504). 잠시 후 다시 시도해 주세요.');
+    }
+    if (res.status === 413) {
+      throw new Error('사진 용량이 너무 큽니다(413). 다른 사진으로 다시 시도해 주세요.');
+    }
+    const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 120);
+    throw new Error(
+      `서버 오류가 발생했습니다 (HTTP ${res.status}). Vercel 배포 설정 및 GEMINI_API_KEY를 확인해 주세요.${snippet ? ` [${snippet}]` : ''}`
+    );
+  }
+
+  if (!parsed) {
+    throw new Error(fallbackError);
+  }
+  return parsed as T;
+}
+
 export default function App() {
   const [activeFocus, setActiveFocus] = useState<WorkspaceFocus>('editor');
   const [mobilePanel, setMobilePanel] = useState<'photo' | 'controls' | 'marketing'>('photo');
@@ -176,12 +210,10 @@ export default function App() {
           categoryHint: category,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || '사진 분석 중 오류가 발생했습니다.');
-      }
-
-      const result = data as PhotoAnalysisResult;
+      const result = await parseApiJson<PhotoAnalysisResult>(
+        res,
+        '사진 분석 응답을 읽지 못했습니다.'
+      );
       if (
         result.detectedCategory === 'apparel' ||
         result.detectedCategory === 'footwear' ||
@@ -238,10 +270,10 @@ export default function App() {
           customPrompt,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'AI 배경 변환 요청에 실패했습니다.');
-      }
+      const data = await parseApiJson<{ imageDataUrl?: string }>(
+        res,
+        'AI 배경 변환 응답을 읽지 못했습니다.'
+      );
       if (data.imageDataUrl) {
         if (!originalBeforeAiSrc) {
           setOriginalBeforeAiSrc(imageSrc);
@@ -287,12 +319,10 @@ export default function App() {
           tone: selectedTone,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || '문구 생성 중 오류가 발생했습니다.');
-      }
-
-      const result = data as MarketingResult;
+      const result = await parseApiJson<MarketingResult>(
+        res,
+        '홍보 문구 응답을 읽지 못했습니다.'
+      );
       setMarketingResult(result);
       setSelectedCaptionIndex(0);
 
@@ -357,10 +387,12 @@ export default function App() {
           hashtagStrategy,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || '해시태그 생성 중 오류가 발생했습니다.');
-      }
+      const data = await parseApiJson<{
+        storeAndLocal?: unknown;
+        brandAndProduct?: unknown;
+        activityAndSeason?: unknown;
+        tip?: unknown;
+      }>(res, '해시태그 응답을 읽지 못했습니다.');
 
       const normalize = (arr: unknown, group: HashtagGroupItem['group']): HashtagGroupItem[] => {
         if (!Array.isArray(arr)) return [];
