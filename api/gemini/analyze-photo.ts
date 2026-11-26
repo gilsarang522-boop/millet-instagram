@@ -30,7 +30,7 @@ function stripJsonFences(raw: string): string {
 }
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = (process.env.GEMINI_API_KEY ?? '').trim().replace(/^['"]|['"]$/g, '');
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY 환경 변수가 설정되어 있지 않습니다. Vercel 프로젝트 설정에서 GEMINI_API_KEY를 추가한 뒤 Redeploy 해주세요.');
   }
@@ -44,9 +44,18 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+function sanitizeErrorSnippet(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
 function extractErrorDetails(err: unknown): { status: number; code: string; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
+  const detail = sanitizeErrorSnippet(raw);
 
   if (
     lower.includes('resource_exhausted') ||
@@ -58,7 +67,7 @@ function extractErrorDetails(err: unknown): { status: number; code: string; mess
     return {
       status: 402,
       code: 'PAID_KEY_REQUIRED',
-      message: 'API 사용량 한도 또는 결제 설정 확인이 필요합니다. Google AI Studio API 키 상태를 확인해 주세요.',
+      message: `API 사용량 한도 또는 결제 설정 확인이 필요합니다. (${detail})`,
     };
   }
 
@@ -66,15 +75,29 @@ function extractErrorDetails(err: unknown): { status: number; code: string; mess
     return {
       status: 403,
       code: 'API_KEY_ERROR',
-      message: 'API 키가 유효하지 않거나 권한이 없습니다. Vercel 환경 변수(GEMINI_API_KEY)를 확인해 주세요.',
+      message: `API 키가 유효하지 않거나 권한이 없습니다. Vercel 환경 변수(GEMINI_API_KEY)를 다시 확인한 뒤 Redeploy 해주세요. (${detail})`,
     };
   }
 
   return {
     status: 500,
     code: 'AI_REQUEST_FAILED',
-    message: raw || '요청을 처리하는 중 문제가 발생했습니다.',
+    message: detail || '요청을 처리하는 중 문제가 발생했습니다.',
   };
+}
+
+function shouldFallbackModel(err: unknown): boolean {
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (lower.includes('api_key_invalid') || lower.includes('api key not valid') || lower.includes('reported as leaked')) {
+    return false;
+  }
+  return (
+    lower.includes('not_found') ||
+    lower.includes('404') ||
+    lower.includes('permission_denied') ||
+    lower.includes('403') ||
+    lower.includes('not supported')
+  );
 }
 
 export default async function handler(req: VercelRequestLike, res: VercelResponseLike) {
@@ -119,56 +142,73 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       .filter(Boolean)
       .join('\n');
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: imageBase64,
-            },
+    const contents = {
+      parts: [
+        {
+          inlineData: {
+            mimeType,
+            data: imageBase64,
           },
-          { text: promptText },
-        ],
-      },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
+        },
+        { text: promptText },
+      ],
+    };
+
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        detectedCategory: { type: Type.STRING },
+        detectedProduct: { type: Type.STRING },
+        recommendedPreset: { type: Type.STRING },
+        suggestedAdjustments: {
           type: Type.OBJECT,
           properties: {
-            detectedCategory: { type: Type.STRING },
-            detectedProduct: { type: Type.STRING },
-            recommendedPreset: { type: Type.STRING },
-            suggestedAdjustments: {
-              type: Type.OBJECT,
-              properties: {
-                brightness: { type: Type.NUMBER },
-                contrast: { type: Type.NUMBER },
-                saturation: { type: Type.NUMBER },
-                warmth: { type: Type.NUMBER },
-                sharpness: { type: Type.NUMBER },
-                vignette: { type: Type.NUMBER },
-              },
-              required: ['brightness', 'contrast', 'saturation', 'warmth', 'sharpness', 'vignette'],
-            },
-            retouchReason: { type: Type.STRING },
-            suggestedHeadline: { type: Type.STRING },
-            suggestedSubcopy: { type: Type.STRING },
+            brightness: { type: Type.NUMBER },
+            contrast: { type: Type.NUMBER },
+            saturation: { type: Type.NUMBER },
+            warmth: { type: Type.NUMBER },
+            sharpness: { type: Type.NUMBER },
+            vignette: { type: Type.NUMBER },
           },
-          required: [
-            'detectedCategory',
-            'detectedProduct',
-            'recommendedPreset',
-            'suggestedAdjustments',
-            'retouchReason',
-            'suggestedHeadline',
-            'suggestedSubcopy',
-          ],
+          required: ['brightness', 'contrast', 'saturation', 'warmth', 'sharpness', 'vignette'],
         },
+        retouchReason: { type: Type.STRING },
+        suggestedHeadline: { type: Type.STRING },
+        suggestedSubcopy: { type: Type.STRING },
       },
-    });
+      required: [
+        'detectedCategory',
+        'detectedProduct',
+        'recommendedPreset',
+        'suggestedAdjustments',
+        'retouchReason',
+        'suggestedHeadline',
+        'suggestedSubcopy',
+      ],
+    };
+
+    let response;
+    try {
+      response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+    } catch (primaryErr) {
+      if (!shouldFallbackModel(primaryErr)) throw primaryErr;
+      response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+    }
 
     const parsed = JSON.parse(stripJsonFences(response.text ?? '{}'));
     res.status(200).json(parsed);

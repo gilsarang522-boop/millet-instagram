@@ -562,7 +562,7 @@ export default function App() {
 
       {/* Main 3-Column Studio Workspace */}
       <main className="flex-1 max-w-[1600px] w-full mx-auto p-4 lg:p-6 grid grid-cols-1 lg:grid-cols-[330px_minmax(0,1fr)_410px] gap-5 items-start">
-        <div className={mobilePanel === 'controls' ? 'block' : 'hidden lg:block'}>
+        <div className={`${mobilePanel === 'controls' ? 'block' : 'hidden lg:block'} lg:sticky lg:top-20`}>
           <PhotoControlsPanel
             hasImage={Boolean(imageSrc)}
             activePreset={activePreset}
@@ -581,7 +581,7 @@ export default function App() {
           />
         </div>
 
-        <div className={mobilePanel === 'photo' ? 'block' : 'hidden lg:block'}>
+        <div className={`${mobilePanel === 'photo' ? 'block' : 'hidden lg:block'} lg:sticky lg:top-20`}>
           <PhotoEditorStage
             imageSrc={imageSrc}
             aspectRatio={aspectRatio}

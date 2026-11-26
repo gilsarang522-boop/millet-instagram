@@ -22,7 +22,7 @@ function parseBody<T>(body: unknown): T {
 }
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = (process.env.GEMINI_API_KEY ?? '').trim().replace(/^['"]|['"]$/g, '');
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY 환경 변수가 설정되어 있지 않습니다. Vercel 프로젝트 설정에서 GEMINI_API_KEY를 추가한 뒤 Redeploy 해주세요.');
   }
@@ -36,9 +36,18 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+function sanitizeErrorSnippet(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
 function extractErrorDetails(err: unknown): { status: number; code: string; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
+  const detail = sanitizeErrorSnippet(raw);
 
   if (
     lower.includes('resource_exhausted') ||
@@ -59,14 +68,14 @@ function extractErrorDetails(err: unknown): { status: number; code: string; mess
     return {
       status: 403,
       code: 'API_KEY_ERROR',
-      message: 'API 키가 유효하지 않거나 권한이 없습니다. Vercel 환경 변수(GEMINI_API_KEY)를 확인해 주세요.',
+      message: `API 키가 유효하지 않거나 권한이 없습니다. Vercel 환경 변수(GEMINI_API_KEY)를 확인해 주세요. (${detail})`,
     };
   }
 
   return {
     status: 500,
     code: 'AI_REQUEST_FAILED',
-    message: raw || '요청을 처리하는 중 문제가 발생했습니다.',
+    message: detail || '요청을 처리하는 중 문제가 발생했습니다.',
   };
 }
 
