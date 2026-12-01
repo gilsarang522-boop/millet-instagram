@@ -86,18 +86,39 @@ function extractErrorDetails(err: unknown): { status: number; code: string; mess
   };
 }
 
+// 모델을 아예 쓸 수 없을 때(404/403)뿐 아니라, 일시적인 서버 혼잡·과부하(503/500 등)일 때도
+// 다음 모델로 넘어가야 500/503 에러가 그대로 사용자에게 노출되지 않습니다.
+const MODEL_CHAIN = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'] as const;
+
+const FALLBACK_ERROR_HINTS = [
+  'not_found',
+  '404',
+  'permission_denied',
+  '403',
+  'not supported',
+  'unsupported model',
+  '503',
+  'unavailable',
+  'high demand',
+  'overloaded',
+  'overload',
+  '500',
+  'internal',
+  'deadline_exceeded',
+  'deadline exceeded',
+  'timeout',
+  'timed out',
+  'econnreset',
+  'fetch failed',
+  'socket hang up',
+];
+
 function shouldFallbackModel(err: unknown): boolean {
   const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
   if (lower.includes('api_key_invalid') || lower.includes('api key not valid') || lower.includes('reported as leaked')) {
     return false;
   }
-  return (
-    lower.includes('not_found') ||
-    lower.includes('404') ||
-    lower.includes('permission_denied') ||
-    lower.includes('403') ||
-    lower.includes('not supported')
-  );
+  return FALLBACK_ERROR_HINTS.some((hint) => lower.includes(hint));
 }
 
 export default async function handler(req: VercelRequestLike, res: VercelResponseLike) {
@@ -204,27 +225,37 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       required: ['overlaySuggestions', 'captions', 'hashtags', 'postingTip'],
     };
 
+    // 첫 모델에만 thinkingConfig를 넣습니다. 폴백 모델이 thinkingConfig를 지원하지 않아
+    // 생길 수 있는 오류를 피하기 위함입니다.
+    const baseConfig = {
+      responseMimeType: 'application/json' as const,
+      responseSchema,
+    };
+    const primaryConfig = { ...baseConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+
     let response;
-    try {
-      response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
-    } catch (primaryErr) {
-      if (!shouldFallbackModel(primaryErr)) throw primaryErr;
-      response = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
-        contents: { parts },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
+    let lastErr: unknown;
+    for (let i = 0; i < MODEL_CHAIN.length; i += 1) {
+      const model = MODEL_CHAIN[i];
+      try {
+        response = await ai.models.generateContent({
+          model,
+          contents: { parts },
+          config: i === 0 ? primaryConfig : baseConfig,
+        });
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!shouldFallbackModel(err)) throw err;
+        console.warn(`[generate-marketing] ${model} 호출 실패, 다음 모델로 폴백합니다:`,
+          (err instanceof Error ? err.message : String(err)).slice(0, 200),
+        );
+      }
+    }
+
+    if (!response) {
+      throw lastErr ?? new Error('마케팅 문구 생성 모델 호출에 모두 실패했습니다.');
     }
 
     const parsed = JSON.parse(stripJsonFences(response.text ?? '{}'));

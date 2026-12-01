@@ -79,6 +79,45 @@ function extractErrorDetails(err: unknown): { status: number; code: string; mess
   };
 }
 
+// 이미지 모델이 혼잡(503)하거나 결과가 비어 있을 때도 사용자에게 500 에러가 그대로
+// 노출되지 않도록, 같은 모델 1회 재시도 후 안정적인 이미지 모델로 폴백합니다.
+const IMAGE_MODEL_CHAIN = ['gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'] as const;
+
+const FALLBACK_ERROR_HINTS = [
+  'not_found',
+  '404',
+  'permission_denied',
+  '403',
+  'not supported',
+  'unsupported model',
+  '503',
+  'unavailable',
+  'high demand',
+  'overloaded',
+  'overload',
+  '500',
+  'internal',
+  'deadline_exceeded',
+  'deadline exceeded',
+  'timeout',
+  'timed out',
+  'econnreset',
+  'fetch failed',
+  'socket hang up',
+];
+
+function shouldFallbackModel(err: unknown): boolean {
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (lower.includes('api_key_invalid') || lower.includes('api key not valid') || lower.includes('reported as leaked')) {
+    return false;
+  }
+  return FALLBACK_ERROR_HINTS.some((hint) => lower.includes(hint));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export default async function handler(req: VercelRequestLike, res: VercelResponseLike) {
   if (req.method !== 'POST') {
     res.status(405).json({ error: 'Method Not Allowed' });
@@ -118,38 +157,70 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
     const mappedRatio = aspectRatio === '4:5' ? '3:4' : aspectRatio === '9:16' ? '9:16' : '1:1';
 
     const ai = getAiClient();
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite-image',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: imageBase64,
+    const imagePart = { inlineData: { mimeType, data: imageBase64 } };
+
+    const callImageModel = (model: string, prompt: string, withImageConfig: boolean) => {
+      if (withImageConfig) {
+        return ai.models.generateContent({
+          model,
+          contents: {
+            parts: [imagePart, { text: prompt }],
+          },
+          config: {
+            imageConfig: {
+              aspectRatio: mappedRatio,
             },
           },
-          { text: finalPrompt },
-        ],
-      },
-      config: {
-        imageConfig: {
-          aspectRatio: mappedRatio,
+        });
+      }
+      // imageConfig를 지원하지 않는 폴백 모델은 비율을 프롬프트로만 전달합니다.
+      return ai.models.generateContent({
+        model,
+        contents: {
+          parts: [imagePart, { text: prompt }],
         },
-      },
-    });
+      });
+    };
 
     let generatedDataUrl: string | null = null;
-    for (const part of response.candidates?.[0]?.content?.parts ?? []) {
-      if (part.inlineData?.data) {
-        const outMime = part.inlineData.mimeType ?? 'image/png';
-        generatedDataUrl = `data:${outMime};base64,${part.inlineData.data}`;
-        break;
+    let lastErr: unknown;
+
+    for (const model of IMAGE_MODEL_CHAIN) {
+      const supportsImageConfig = model === IMAGE_MODEL_CHAIN[0];
+      const prompt = supportsImageConfig
+        ? finalPrompt
+        : `${finalPrompt} Output aspect ratio: ${aspectRatio ?? '1:1'}.`;
+
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          const response = await callImageModel(model, prompt, supportsImageConfig);
+          for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+            if (part.inlineData?.data) {
+              const outMime = part.inlineData.mimeType ?? 'image/png';
+              generatedDataUrl = `data:${outMime};base64,${part.inlineData.data}`;
+              break;
+            }
+          }
+          if (!generatedDataUrl) {
+            lastErr = new Error('이미지 생성 결과가 비어 있습니다.');
+          }
+        } catch (err) {
+          lastErr = err;
+          if (!shouldFallbackModel(err)) throw err;
+          console.warn(`[reimagine-photo] ${model} ${attempt}차 시도 실패:`,
+            (err instanceof Error ? err.message : String(err)).slice(0, 200),
+          );
+        }
+
+        if (generatedDataUrl) break;
+        if (attempt === 1) await sleep(800);
       }
+
+      if (generatedDataUrl) break;
     }
 
     if (!generatedDataUrl) {
-      res.status(500).json({ error: '이미지를 생성하지 못했습니다. 다시 시도해 주세요.' });
-      return;
+      throw lastErr ?? new Error('이미지를 생성하지 못했습니다. 다시 시도해 주세요.');
     }
 
     res.status(200).json({ imageDataUrl: generatedDataUrl });
