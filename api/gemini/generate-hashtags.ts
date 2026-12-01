@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
 interface VercelRequestLike {
   method?: string;
@@ -229,13 +229,14 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       required: ['storeAndLocal', 'brandAndProduct', 'activityAndSeason', 'tip'],
     };
 
-    // thinkingConfig는 넣지 않습니다. 모델마다 thinking level 지원 여부가 달라
-    // (gemini-3.8-flash는 minimal 미지원 등) 폴백 시 오류가 날 수 있으므로
-    // 모든 모델을 동일한 baseConfig로 안전하게 호출합니다.
+    // thinkingConfig는 첫 모델(gemini-3.8-flash)에만 넣습니다. 이 모델은 low/medium/high를
+    // 지원하지만 기본값이 medium이라 처리 시간이 길어집니다. 폴백 모델은 thinking level
+    // 지원이 달라질 수 있으므로 baseConfig만으로 호출합니다.
     const baseConfig = {
       responseMimeType: 'application/json' as const,
       responseSchema,
     };
+    const primaryConfig = { ...baseConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
 
     let response;
     let lastErr: unknown;
@@ -245,7 +246,7 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
         response = await ai.models.generateContent({
           model,
           contents: { parts },
-          config: baseConfig,
+          config: i === 0 ? primaryConfig : baseConfig,
         });
         lastErr = undefined;
         break;
