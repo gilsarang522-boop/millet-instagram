@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 
 interface VercelRequestLike {
   method?: string;
@@ -88,7 +88,8 @@ function extractErrorDetails(err: unknown): { status: number; code: string; mess
 
 // 모델을 아예 쓸 수 없을 때(404/403)뿐 아니라, 일시적인 서버 혼잡·과부하(503/500 등)일 때도
 // 다음 모델로 넘어가야 500/503 에러가 그대로 사용자에게 노출되지 않습니다.
-const MODEL_CHAIN = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'] as const;
+// 종료(shutdown)된 gemini-2.0-flash는 제거하고, 최신 안정 Flash 모델을 우선 시도합니다.
+const MODEL_CHAIN = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 
 const FALLBACK_ERROR_HINTS = [
   'not_found',
@@ -225,13 +226,13 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       required: ['overlaySuggestions', 'captions', 'hashtags', 'postingTip'],
     };
 
-    // 첫 모델에만 thinkingConfig를 넣습니다. 폴백 모델이 thinkingConfig를 지원하지 않아
-    // 생길 수 있는 오류를 피하기 위함입니다.
+    // thinkingConfig는 넣지 않습니다. 모델마다 thinking level 지원 여부가 달라
+    // (gemini-3.8-flash는 minimal 미지원 등) 폴백 시 오류가 날 수 있으므로
+    // 모든 모델을 동일한 baseConfig로 안전하게 호출합니다.
     const baseConfig = {
       responseMimeType: 'application/json' as const,
       responseSchema,
     };
-    const primaryConfig = { ...baseConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
 
     let response;
     let lastErr: unknown;
@@ -241,7 +242,7 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
         response = await ai.models.generateContent({
           model,
           contents: { parts },
-          config: i === 0 ? primaryConfig : baseConfig,
+          config: baseConfig,
         });
         lastErr = undefined;
         break;
