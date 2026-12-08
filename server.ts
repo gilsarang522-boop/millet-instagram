@@ -26,6 +26,10 @@ function getAiClient(): GoogleGenAI {
 }
 
 function extractErrorDetails(err: unknown): { status: number; code: string; message: string } {
+  if (err instanceof AiBusyError) {
+    return { status: 503, code: 'AI_BUSY', message: err.message };
+  }
+
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
 
@@ -52,11 +56,158 @@ function extractErrorDetails(err: unknown): { status: number; code: string; mess
     };
   }
 
+  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('overload') || lower.includes('high demand')) {
+    return { status: 503, code: 'AI_BUSY', message: BUSY_NOTICE };
+  }
+
   return {
     status: 500,
     code: 'AI_REQUEST_FAILED',
-    message: raw || '요청을 처리하는 중 문제가 발생했습니다.',
+    message: 'AI 응답을 받는 중 문제가 생겼습니다. 잠시 후 다시 시도해 주세요.',
   };
+}
+
+
+// ── Gemini 호출 공통 처리 ──────────────────────────────────────────────
+// 1) 503 UNAVAILABLE·과부하·일시적 네트워크 오류가 나면 1.2초, 3초 기다렸다가 같은 모델로 다시 시도합니다.
+// 2) 그래도 안 되면 예비 모델로 자동 전환합니다. (지금 실제로 서비스 중인 모델만 사용)
+// 3) 모든 재시도와 예비 모델이 실패해야만, 원시 JSON 대신 읽기 쉬운 한국어 안내를 돌려줍니다.
+const TEXT_MODEL_CHAIN = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+const IMAGE_MODEL_CHAIN = ['gemini-3.1-flash-lite-image', 'gemini-3.1-flash-image', 'gemini-nano-banana-2.1'];
+
+const RETRY_DELAYS_MS = [1200, 3000];
+const ATTEMPT_TIMEOUT_MS = 25000;
+const TOTAL_BUDGET_MS = 42000;
+
+const DEAD_MODEL_HINTS = ['not_found', '404', 'not supported', 'unsupported', 'does not exist', 'model_not_found'];
+const FATAL_HINTS = ['api_key_invalid', 'api key not valid', 'reported as leaked', 'permission_denied', 'unauthenticated', 'api key expired'];
+const BUSY_HINTS = [
+  '503',
+  'unavailable',
+  'high demand',
+  'spike',
+  'overloaded',
+  'overload',
+  '429',
+  'resource_exhausted',
+  'rate limit',
+  '500',
+  'internal',
+  'deadline_exceeded',
+  'deadline exceeded',
+  'timeout',
+  'timed out',
+  'econnreset',
+  'econnrefused',
+  'fetch failed',
+  'socket hang up',
+  'network',
+  'enotfound',
+];
+
+type FailureKind = 'fatal' | 'dead' | 'busy' | 'other';
+
+function classifyFailure(err: unknown): FailureKind {
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (FATAL_HINTS.some((hint) => lower.includes(hint))) return 'fatal';
+  if (DEAD_MODEL_HINTS.some((hint) => lower.includes(hint))) return 'dead';
+  if (BUSY_HINTS.some((hint) => lower.includes(hint))) return 'busy';
+  return 'other';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(task: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`deadline_exceeded: ${ms}ms 안에 응답이 없습니다.`)), ms);
+    task.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+class AiBusyError extends Error {
+  readonly code = 'AI_BUSY';
+  constructor(message: string) {
+    super(message);
+    this.name = 'AiBusyError';
+  }
+}
+
+const BUSY_NOTICE =
+  '지금 구글 AI 서버에 요청이 몰려서 답을 받지 못했어요. 1~2분 뒤에 버튼을 다시 한 번 눌러 주세요. (자동 재시도와 예비 AI 모델까지 모두 응답이 없었습니다.)';
+
+function withoutThinkingConfig(config: any) {
+  // 예비 모델은 thinking level 지원이 다를 수 있으므로 thinkingConfig만 떼고 호출합니다.
+  if (!config || typeof config !== 'object') return config;
+  const { thinkingConfig: _ignored, ...rest } = config;
+  return rest;
+}
+
+async function generateContentWithFallback(
+  ai: GoogleGenAI,
+  request: any,
+  failureMessage: string = BUSY_NOTICE,
+): Promise<any> {
+  const primaryModel: string = request?.model ?? TEXT_MODEL_CHAIN[0];
+  const isImage =
+    typeof primaryModel === 'string' && (primaryModel.includes('image') || primaryModel.includes('nano-banana'));
+  const chain: string[] = isImage
+    ? [primaryModel, ...IMAGE_MODEL_CHAIN.filter((model) => model !== primaryModel)]
+    : [primaryModel, ...TEXT_MODEL_CHAIN.filter((model) => model !== primaryModel)];
+
+  const startedAt = Date.now();
+  let lastErr: any = null;
+
+  for (let i = 0; i < chain.length; i += 1) {
+    const model = chain[i];
+    const config = i === 0 ? request?.config : withoutThinkingConfig(request?.config);
+
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
+      if (remaining < 2500) break;
+
+      try {
+        const call: any = ai.models.generateContent({ ...(request ?? {}), model, config });
+        return await withTimeout<any>(call, Math.min(ATTEMPT_TIMEOUT_MS, remaining));
+      } catch (err) {
+        lastErr = err;
+        const kind = classifyFailure(err);
+        console.warn(
+          `[gemini] ${model} ${attempt + 1}차 시도 실패(${kind}):`,
+          (err instanceof Error ? err.message : String(err)).slice(0, 200),
+        );
+        if (kind === 'fatal') throw err;
+        if (kind === 'dead') break;
+      }
+
+      if (attempt === RETRY_DELAYS_MS.length) break;
+      const wait = RETRY_DELAYS_MS[attempt];
+      if (Date.now() - startedAt + wait + 2500 > TOTAL_BUDGET_MS) break;
+      await sleep(wait);
+    }
+  }
+
+  const lastLower = (lastErr instanceof Error ? lastErr.message : String(lastErr ?? '')).toLowerCase();
+  if (
+    lastLower.includes('resource_exhausted') ||
+    lastLower.includes('429') ||
+    lastLower.includes('quota') ||
+    lastLower.includes('billing') ||
+    lastLower.includes('paid')
+  ) {
+    throw lastErr;
+  }
+  throw new AiBusyError(failureMessage);
 }
 
 const app = express();
@@ -99,7 +250,7 @@ app.post('/api/gemini/analyze-photo', async (req: Request, res: Response) => {
       .filter(Boolean)
       .join('\n');
 
-    const response = await ai.models.generateContent({
+    const response = await generateContentWithFallback(ai, {
       model: 'gemini-4-hydrogen',
       contents: {
         parts: [
@@ -220,7 +371,7 @@ app.post('/api/gemini/generate-marketing', async (req: Request, res: Response) =
     }
     parts.push({ text: promptText });
 
-    const response = await ai.models.generateContent({
+    const response = await generateContentWithFallback(ai, {
       model: 'gemini-4-hydrogen',
       contents: { parts },
       config: {
@@ -354,7 +505,7 @@ app.post('/api/gemini/generate-hashtags', async (req: Request, res: Response) =>
     }
     parts.push({ text: promptText });
 
-    const response = await ai.models.generateContent({
+    const response = await generateContentWithFallback(ai, {
       model: 'gemini-4-hydrogen',
       contents: { parts },
       config: {
@@ -424,7 +575,7 @@ app.post('/api/gemini/reimagine-photo', async (req: Request, res: Response) => {
     const mappedRatio = aspectRatio === '4:5' ? '3:4' : aspectRatio === '9:16' ? '9:16' : '1:1';
 
     const ai = getAiClient();
-    const response = await ai.models.generateContent({
+    const response = await generateContentWithFallback(ai, {
       model: 'gemini-3.1-flash-lite-image',
       contents: {
         parts: [

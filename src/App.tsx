@@ -48,6 +48,35 @@ const DEFAULT_OVERLAY: OverlayConfig = {
   fontScale: 1,
 };
 
+const AI_BUSY_MESSAGE =
+  '지금 구글 AI 서버에 요청이 몰려서 답을 받지 못했어요. 1~2분 뒤에 버튼을 다시 한 번 눌러 주세요.';
+
+// 서버가 원시 JSON 오류(예: 503 UNAVAILABLE)를 돌려줘도 화면에는 읽기 쉬운 한국어만 보이게 합니다.
+function humanizeApiError(raw: string): string {
+  const text = (raw ?? '').trim();
+  const lower = text.toLowerCase();
+  if (!text) return '잠시 후 다시 시도해 주세요.';
+  if (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overload') ||
+    lower.includes('과부하')
+  ) {
+    return AI_BUSY_MESSAGE;
+  }
+  if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return '지금은 AI 사용량이 잠시 한도에 닿았어요. 1~2분 뒤에 다시 시도해 주세요.';
+  }
+  if (lower.includes('api_key') || lower.includes('api key') || lower.includes('permission_denied')) {
+    return 'AI 키 설정에 문제가 있어요. Vercel의 GEMINI_API_KEY 설정을 확인해 주세요.';
+  }
+  if (text.startsWith('{') || text.startsWith('[')) {
+    return 'AI 응답을 받는 중 문제가 생겼습니다. 잠시 후 다시 시도해 주세요.';
+  }
+  return text;
+}
+
 async function parseApiJson<T = Record<string, unknown>>(
   res: Response,
   fallbackError: string
@@ -62,7 +91,7 @@ async function parseApiJson<T = Record<string, unknown>>(
 
   if (!res.ok) {
     if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
-      throw new Error(parsed.error);
+      throw new Error(humanizeApiError(parsed.error));
     }
     if (res.status === 504) {
       throw new Error('서버 응답 시간이 초과되었습니다(504). 잠시 후 다시 시도해 주세요.');
@@ -71,8 +100,9 @@ async function parseApiJson<T = Record<string, unknown>>(
       throw new Error('사진 용량이 너무 큽니다(413). 다른 사진으로 다시 시도해 주세요.');
     }
     const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 120);
+    const safeSnippet = snippet.startsWith('{') || snippet.startsWith('[') ? '' : snippet;
     throw new Error(
-      `서버 오류가 발생했습니다 (HTTP ${res.status}). Vercel 배포 설정 및 GEMINI_API_KEY를 확인해 주세요.${snippet ? ` [${snippet}]` : ''}`
+      `서버 오류가 발생했습니다 (HTTP ${res.status}). 잠시 후 다시 시도해 주세요.${safeSnippet ? ` [${safeSnippet}]` : ''}`
     );
   }
 
