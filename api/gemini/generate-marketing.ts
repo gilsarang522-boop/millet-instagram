@@ -116,6 +116,8 @@ const TOTAL_BUDGET_MS = 45000;
 const DEAD_MODEL_HINTS = ['not_found', '404', 'not supported', 'unsupported', 'does not exist', 'model_not_found'];
 // 다시 시도해도 결과가 같은 오류 — 즉시 중단합니다.
 const FATAL_HINTS = ['api_key_invalid', 'api key not valid', 'reported as leaked', 'permission_denied', 'unauthenticated', 'api key expired'];
+// 사용량 한도·결제 문제 — 기다려도 풀리지 않으므로 바로 다음 예비 모델로 넘어갑니다.
+const QUOTA_HINTS = ['resource_exhausted', 'quota', 'billing', 'requires a paid', 'paid key required'];
 // 잠시 뒤 다시 시도하면 풀릴 수 있는 오류 — 503 UNAVAILABLE, 과부하, 레이트리밋, 네트워크.
 const BUSY_HINTS = [
   '503',
@@ -141,12 +143,13 @@ const BUSY_HINTS = [
   'enotfound',
 ];
 
-type FailureKind = 'fatal' | 'dead' | 'busy' | 'other';
+type FailureKind = 'fatal' | 'dead' | 'quota' | 'busy' | 'other';
 
 function classifyFailure(err: unknown): FailureKind {
   const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
   if (FATAL_HINTS.some((hint) => lower.includes(hint))) return 'fatal';
   if (DEAD_MODEL_HINTS.some((hint) => lower.includes(hint))) return 'dead';
+  if (QUOTA_HINTS.some((hint) => lower.includes(hint))) return 'quota';
   if (BUSY_HINTS.some((hint) => lower.includes(hint))) return 'busy';
   return 'other';
 }
@@ -239,7 +242,7 @@ async function generateJsonWithFallback(
           (err instanceof Error ? err.message : String(err)).slice(0, 200),
         );
         if (kind === 'fatal') throw err;
-        if (kind === 'dead') break;
+        if (kind === 'dead' || kind === 'quota') break;
       }
 
       if (attempt === RETRY_DELAYS_MS.length) break;

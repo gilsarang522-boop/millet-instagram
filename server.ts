@@ -81,6 +81,7 @@ const TOTAL_BUDGET_MS = 42000;
 
 const DEAD_MODEL_HINTS = ['not_found', '404', 'not supported', 'unsupported', 'does not exist', 'model_not_found'];
 const FATAL_HINTS = ['api_key_invalid', 'api key not valid', 'reported as leaked', 'permission_denied', 'unauthenticated', 'api key expired'];
+const QUOTA_HINTS = ['resource_exhausted', 'quota', 'billing', 'requires a paid', 'paid key required'];
 const BUSY_HINTS = [
   '503',
   'unavailable',
@@ -105,12 +106,13 @@ const BUSY_HINTS = [
   'enotfound',
 ];
 
-type FailureKind = 'fatal' | 'dead' | 'busy' | 'other';
+type FailureKind = 'fatal' | 'dead' | 'quota' | 'busy' | 'other';
 
 function classifyFailure(err: unknown): FailureKind {
   const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
   if (FATAL_HINTS.some((hint) => lower.includes(hint))) return 'fatal';
   if (DEAD_MODEL_HINTS.some((hint) => lower.includes(hint))) return 'dead';
+  if (QUOTA_HINTS.some((hint) => lower.includes(hint))) return 'quota';
   if (BUSY_HINTS.some((hint) => lower.includes(hint))) return 'busy';
   return 'other';
 }
@@ -187,7 +189,7 @@ async function generateContentWithFallback(
           (err instanceof Error ? err.message : String(err)).slice(0, 200),
         );
         if (kind === 'fatal') throw err;
-        if (kind === 'dead') break;
+        if (kind === 'dead' || kind === 'quota') break;
       }
 
       if (attempt === RETRY_DELAYS_MS.length) break;
